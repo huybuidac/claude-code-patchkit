@@ -99,6 +99,46 @@ Two states matter:
 
 Verified end to end on 2.1.250 macOS arm64: pristine → `apply` → Agent tool `model` loses its enum and a subagent really runs on `gpt-5.6-luna[1M]`; `revert` → enum returns.
 
+## AOT-compiled binaries (2.1.339+)
+
+From **2.1.339** Claude Code is built with `bun build --compile --aot`: an ahead-of-time compiled native ARM64 image (`BUNAOT01` header in the `__BUN` segment) and **no JS source**. Every app module in the graph has an empty `contents` slice. The switch is not tied to the bun version: 2.1.337 and 2.1.339 both embed bun 1.4.6. 2.1.347 moved to bun 1.5.0, which bumped the image format from 5 to 6.
+
+`patch-bin.js` detects such a binary and hands **`subagent-model`** and **`code-mode-gateway`** to `patches/aot.js`, which edits native instructions. The other patches have no native version and report `abnormal` with a note saying so.
+
+How `aot.js` finds its sites (layout from oven-sh/WebKit `Source/JavaScriptCore/aot/`):
+
+- **Strings.** Text is plaintext in the image's `Text` section. Compiled code loads string constant N as `movz xR,#lo ; movk xR,#hi,lsl#16 ; bl <stub>`. `FunctionStarts` gives every function's offset, so the path is: text → constant number → the functions that load it.
+- **`subagent-model`** (2 instructions). The Agent schema builder is the one function that loads the `subagent_type`, `model` and `effort` descriptions in that order. Its model call `mov x0,x1 ; mov x1,#undefined ; bl <enum factory>` becomes `mov x0,#undefined ; … ; bl <string factory wrapper>`. The wrapper is the slow path that `subagent_type` already uses. The shape guard after the call falls back to a generic `.optional()`, which accepts the string schema.
+- **`code-mode-gateway`** (11 instructions, or 9 with `--no-continuity`). Code Mode asks two predicates, `<gw>()` and `<3p>()`, whether the connection is a gateway or a third-party provider. Every classified `bl <predicate>` becomes `mov x0,#6` (JS `false`). The sites are:
+  - the four refusal functions (eligibility, review, later, close), one `<gw>` and one `<3p>` call each;
+  - the close veto;
+  - two continuity guards that only exist from 2.1.339:
+    - **resume-gate**: without it, `--resume` of a Code Mode session through a gateway is refused;
+    - **sent-guard**: emits "Nothing was sent. This session was in Code Mode…".
+- **Why call sites, not the predicates or the branches.** Stubbing the predicate bodies changes callers a direct-call scan cannot see. Branch-skipping only the 5 refusal sites leaves `--resume` broken, which the patched 2.1.337 does not.
+
+Fail-closed rules:
+
+- A census requires every direct call or jump to either predicate to be a classified site, exactly one of each kind. Anything else (a new refusal site, an unknown instruction where a call belongs, a half-patched binary, an unknown image format, a non-arm64 Mach-O) is `abnormal`, and nothing is written.
+- The AOT sidecar holds hex `expect`/`write` words. It is trusted only if putting its originals back re-derives exactly the same sites. Without a sidecar a patched binary is still recognised by structure, but `revert` refuses and points to the `.bak`.
+- `apply` with a different `--no-continuity` setting than the one already applied refuses: revert, then apply again.
+
+Verified on 2.1.339, 2.1.345 and 2.1.347 macOS arm64 through a real gateway:
+
+- `mcp serve` shows Agent `model` as a plain string;
+- an Agent call with `opus[1M]` runs on `claude-opus-5-5`;
+- the TUI says "Code Mode (experimental) is on";
+- `-p` runs a REPL script;
+- `--resume` of a Code Mode session continues;
+- `revert` restores every byte before the code signature.
+
+**Limits:**
+
+- darwin-arm64 only. Linux and Windows AOT images scan `abnormal`.
+- The shapes are strict on purpose, so a codegen change shows up as `abnormal` and needs re-derivation instead of a wrong patch.
+
+The last release with JS source is **2.1.337**. Pin it if you need the other patches: point `~/.local/bin/claude` at it and set `DISABLE_AUTOUPDATER=1` in `~/.claude/settings.json` `env`.
+
 ## Revert
 
 `revert` prefers the **sidecar** `<binary>.rtk-<patch>.json` that `apply` writes: it records the original bytes for each offset, so the reverse-patch is exact and immune to build mismatch. This matters because a patched binary alone cannot reconstruct a drifted alias — only its length survives. Its `graphEdits` array holds the original bytecode-slice lengths, restored the same way; a sidecar written before that field existed reverts the source sites and leaves the graph alone.

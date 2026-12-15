@@ -7,8 +7,8 @@ Unlock the `model` parameter on the Agent/Task tool from a fixed model-alias enu
 | Field | Value |
 |-------|-------|
 | Author | @huybuidac |
-| Version | 1.9.3 |
-| Tested versions | 2.1.116 → 2.1.332 macOS arm64; 2.1.x Windows arm64 (see [Changelog](#changelog)) |
+| Version | 2.0.0 |
+| Tested versions | 2.1.116 → 2.1.337 macOS arm64 (JS source); 2.1.339, 2.1.345, 2.1.347 macOS arm64 (AOT, via `aot.js`); 2.1.x Windows arm64 (see [Changelog](#changelog)) |
 | Risk level | low |
 | Reversible | yes (sidecar reverse-patch, or backup) |
 | Platforms | macOS (arm64/x86_64), Linux, Windows (arm64/x64) |
@@ -151,10 +151,24 @@ Functional test — in a fresh session, spawn an Agent with a full model ID (`mo
 5. **Startup cost** — the patched module compiles from source instead of loading bytecode: ~50 ms on 2.1.250 (3.9 MB chunk). Every other module keeps its bytecode.
 6. **Backup rotation** — each apply leaves a ~290 MB `.bak.<ts>`. Prune: `ls -t "$BIN".bak.* | tail -n +3 | xargs -r rm`.
 
+## AOT builds (2.1.339+)
+
+There is no JS source to edit, so `patch-bin.js` delegates to `aot.js`, which rewrites two native instructions in the Agent schema builder:
+
+| Site | Before | After |
+|------|--------|-------|
+| `model:argument` | `mov x0,x1` (alias array) | `mov x0,#0xa` (undefined) |
+| `model:factory` | `bl <enum factory>` | `bl <string factory wrapper>` |
+
+The builder is found as the one function that loads the `subagent_type`, `model` and `effort` descriptions in that order. The wrapper is the slow path that `subagent_type`'s inlined `string()` already calls. Derivation, fail-closed checks and the sidecar format are in SKILL.md, "AOT-compiled binaries". The same behavioural check applies: `mcp serve` + `tools/list` shows no `enum`, and an Agent call with a full model ID runs.
+
 ## Changelog
 
 | Date | Version | Note |
 |------|---------|------|
+| 2026-12-15 | 2.0.0 | **Native patch for AOT builds** (`aot.js`), found independently by two sessions that ended up with the same two instructions. This corrects 1.9.5's "infeasible": calling the string factory's slow-path wrapper avoids the calling-convention mismatch, and the builder's shape guard falls back to a generic `.optional()`. Verified on 2.1.339, 2.1.345 and 2.1.347 macOS arm64: `tools/list` has no `enum`; an Agent call with `opus[1M]` ran on `claude-opus-5-5` and one with `claude-haiku-5-5[1M]` on `claude-haiku-5-5`, both through a real gateway; `revert` restores the code byte for byte. |
+| 2026-12-15 | 1.9.5 | Applied to 2.1.337 macOS arm64 (`B(IZa)` → `n()   `), the last release that still ships JS source. Verified via `mcp serve` + `tools/list`: `model` is a bare string. **2.1.339+ is built with `bun --compile --aot`** (native code, no source), so this patch cannot apply there; on the native image the swap is also infeasible in principle, because the enum and string factories differ in calling convention and result layout. |
+| 2026-12-01 | 1.9.4 | Applied to 2.1.333 macOS arm64 (380 MB), no derivation change needed. Enum factory `U` → `W`, hoisted constant `d6l` → `jfd`, string factory still `o` (`W(jfd)` → `o()   `). Bytecode rec#1068 zeroed. Verified via `mcp serve` + `tools/list`: the patched binary has no `enum`, the backup still does. |
 | 2026-11-25 | 1.9.3 | Applied to 2.1.332 macOS arm64 (366 MB), no derivation change needed. All three names drifted: enum factory `B` → `U`, hoisted constant `Z6a` → `d6l`, string factory `r` → `o` (`U(d6l)` → `o()   `). Bytecode rec#1024 zeroed. Verified via `mcp serve` + `tools/list`: the patched binary has no `enum`, the backup still does. |
 | 2026-11-18 | 1.9.2 | Applied to 2.1.327 macOS arm64 (338 MB), no derivation change needed. Both names drifted: the hoisted constant `C8i` → `Z6a` and the string factory `o` → `r` (`B(Z6a)` → `r()   `). Bytecode rec#903 zeroed. Verified via `mcp serve` + `tools/list`: the patched binary has no `enum`, the backup still does. |
 | 2026-11-11 | 1.9.1 | Applied to 2.1.322 macOS arm64 (309 MB), no derivation change needed. The hoisted constant was renamed `VFi` → `C8i`; the hoisted-form rule resolved it first try (`B(C8i)` → `o()   `). Bytecode rec#799 zeroed. Verified via `mcp serve` + `tools/list`: patched binary shows `model` as a bare `{"type":"string"}`, while the backup still has the enum. |

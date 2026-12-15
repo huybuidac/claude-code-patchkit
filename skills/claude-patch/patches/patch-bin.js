@@ -2,7 +2,7 @@
 // patch-bin.js — scan, apply, and revert binary patches for the Claude Code CLI.
 //
 //   node patch-bin.js scan   [--patch <id>] [--bin <path>] [--json]
-//   node patch-bin.js apply  [--patch <id>] [--bin <path>]
+//   node patch-bin.js apply  [--patch <id>] [--bin <path>] [--no-continuity]
 //   node patch-bin.js revert [--patch <id>] [--bin <path>]
 //   node patch-bin.js status [--bin <path>] [--json]   # scan every registered patch
 //   node patch-bin.js list                             # registered patch ids
@@ -21,10 +21,14 @@
 // apply also zeroes the `bytecode` slice of the module holding the patch site, which makes
 // bun fall back to compiling that module's source — the copy the patch edits. See the
 // bun module-graph section below.
+//
+// From 2.1.339 the binary is AOT-compiled native code with no JS source. The patches that
+// have a native equivalent (aot.js) are delegated there; the rest report that they cannot apply.
 
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const aot = require('./aot.js');
 
 // --- patch definitions -----------------------------------------------------
 
@@ -128,6 +132,19 @@ const CODEMODEGW = {
   // …and then installs a provider-only veto: `<set>(()=><3p>()?"provider":void 0),"none"`.
   // Dropping the call leaves any earlier admin/compliance veto in place.
   closeVetoRe: tp => new RegExp(`\\.signedInAs=[\\w$]{1,8}\\(\\),([\\w$]{1,8}\\(\\(\\)=>${tp.replace(/\$/g, '\\$')}\\(\\)\\?"provider":void 0\\),)"none"`),
+  // 2.1.333 folded `headless_provider` into eligibility and replaced the mid-session veto with
+  // `laterRefusal`. Every site now reads `<gw>()||<3p>()`, captured once from eligibility.
+  v2: {
+    eligRe: /^if\(([\w$]{1,8})\(\)\|\|([\w$]{1,8})\(\)\)return"provider";/,
+    eligPre: 'return"engine";',
+    eligPost: ['return"credentials"', 'return"compliance"'],
+    reviewPre: 'return"compliance";',
+    reviewPost: 'return"model"',
+    // Same bytes for laterRefusal and close; what follows tells them apart.
+    armPre: '?"compliance":',
+    laterPost: '?"provider_moved":',
+    closePost: '?"model":void 0',
+  },
   // Proves the sites belong to Code Mode and not some other provider-gated feature.
   reasonText: 'case"provider":return"it isn\'t offered yet through a gateway or proxy',
 };
@@ -228,7 +245,8 @@ function parseGraph(file) {
     if (modOff + modLen > byteCount) return null;
 
     const table = Buffer.from(readAt(file, base + modOff, modLen), 'latin1');
-    const graph = { base, tableOffset: base + modOff, count: modLen / GRAPH.recSize, table, file };
+    const entry = head.readUInt32LE(16);
+    const graph = { base, tableOffset: base + modOff, count: modLen / GRAPH.recSize, table, file, entry };
     const first = moduleName(graph, 0);
     if (!first.startsWith(GRAPH.namePrefix)) return null;
     return graph;
@@ -245,6 +263,14 @@ const field = (g, rec, at) => ({
 function moduleName(g, rec) {
   const p = field(g, rec, 0);
   return readAt(g.file, g.base + p.offset, Math.min(p.len, 256));
+}
+
+// `bun build --compile --aot` (Claude Code 2.1.339+) ships a compiled program image and no JS
+// source: every app module, the entry point included, has an empty `contents` slice. Source
+// patches have nothing to edit there, so say that instead of "fingerprint changed".
+function isAotImage(file) {
+  const g = parseGraph(file);
+  return g !== null && g.entry < g.count && field(g, g.entry, 8).len === 0;
 }
 
 // The module whose `contents` slice contains `offset`, i.e. the one whose source carries
@@ -425,6 +451,59 @@ function deriveResumeModelSites(file) {
 // veto; headless launch and mid-session veto. They are patched all-or-nothing — a half-patched set would still refuse,
 // only with a different reason — so every site's postMatch requires the whole set to derive.
 function deriveCodeModeGwSites(file) {
+  return findAll(file, CODEMODEGW.landmark).length ? deriveCodeModeGwV1(file) : deriveCodeModeGwV2(file);
+}
+
+// Five sites (2.1.333+): eligibility, review, laterRefusal, close, closeVeto.
+function deriveCodeModeGwV2(file) {
+  const c = CODEMODEGW;
+  const v = c.v2;
+  const reasonOk = findAll(file, c.reasonText).length > 0;
+  const sites = [];
+  const names = [];
+
+  for (const at of findAll(file, v.eligPre + 'if(')) {
+    const offset = at + v.eligPre.length;
+    const m = v.eligRe.exec(readAt(file, offset, 64));
+    if (!m) continue;
+    const after = readAt(file, offset + m[0].length, 300);
+    names.push({ gw: m[1], tp: m[2] });
+    sites.push({ kind: 'eligibility', offset, anchor: m[0], preMatch: true, postMatch: v.eligPost.every(x => after.includes(x)), isAnchor: true });
+  }
+
+  for (const { gw, tp } of names) {
+    const stmt = c.review(gw, tp);
+    for (const at of findAll(file, v.reviewPre + stmt)) {
+      const offset = at + v.reviewPre.length;
+      const post = readAt(file, offset + stmt.length, 64).includes(v.reviewPost);
+      sites.push({ kind: 'review', offset, anchor: stmt, preMatch: true, postMatch: post, isAnchor: true });
+    }
+    const arm = c.close(gw, tp);
+    for (const at of findAll(file, v.armPre + arm)) {
+      const offset = at + v.armPre.length;
+      const after = readAt(file, offset + arm.length, 40);
+      const kind = after.includes(v.laterPost) ? 'later' : after.includes(v.closePost) ? 'close' : null;
+      if (kind) sites.push({ kind, offset, anchor: arm, preMatch: true, postMatch: true, isAnchor: true });
+    }
+    const re = c.closeVetoRe(tp);
+    for (const at of findAll(file, '.signedInAs=')) {
+      const m = re.exec(readAt(file, at, 96));
+      if (!m || m.index !== 0) continue;
+      sites.push({ kind: 'closeVeto', offset: at + m[0].indexOf(m[1]), anchor: m[1], preMatch: true, postMatch: true, isAnchor: true });
+    }
+  }
+
+  const count = k => sites.filter(x => x.kind === k).length;
+  const n = count('eligibility');
+  const complete = reasonOk && n > 0 && ['review', 'later', 'close', 'closeVeto'].every(k => count(k) === n);
+  return sites.map(x => {
+    const postMatch = x.postMatch && complete;
+    return { ...x, postMatch, replacement: x.preMatch && postMatch ? padTo(c.markComment, x.anchor.length) : null };
+  });
+}
+
+// Six sites (2.1.332).
+function deriveCodeModeGwV1(file) {
   const c = CODEMODEGW;
   const reasonOk = findAll(file, c.reasonText).length > 0;
   const sites = [];
@@ -515,7 +594,9 @@ function scan(file, patchId) {
   // A patched binary legitimately has no landmark (the block it named was rewritten),
   // so only the both-zero case means the fingerprint itself is gone.
   if (sites.length === 0 && markerOffsets.length === 0) {
-    notes.push('landmark not found — fingerprint changed, do not patch blind');
+    notes.push(isAotImage(file)
+      ? `AOT-compiled binary (bun --compile --aot): it ships no JS source; only ${aot.ids.join(', ')} have native versions`
+      : 'landmark not found — fingerprint changed, do not patch blind');
   }
   anchors.forEach(s => {
     if (!s.replacement) {
@@ -754,6 +835,41 @@ function cmdRevert(bin, patchId) {
   console.log(`Reverted successfully (anchor=${after.anchorCount} marker=0)`);
 }
 
+// --- AOT builds --------------------------------------------------------------
+
+// AOT sidecars hold hex expect/write words, not latin1 anchor/replacement, so they never go
+// through cmdRevert: aot.js verifies and reverts its own.
+const aotOpts = (patchId, opts) => (patchId === 'code-mode-gateway' ? opts : {});
+
+function aotScan(bin, patchId, opts) {
+  return { file: bin, size: fs.statSync(bin).size, aot: true, ...aot.scan(bin, patchId, aotOpts(patchId, opts)) };
+}
+
+function printAotScan(r, json) {
+  if (json) return console.log(JSON.stringify(r, null, 2));
+  console.log(`File: ${r.file} (${(r.size / 1024 / 1024).toFixed(1)} MB, AOT image)`);
+  console.log(`Patch: ${r.patch}`);
+  const cont = r.state === 'patched' && r.facts && typeof r.facts.continuity === 'boolean'
+    ? ` (${r.facts.continuity ? 'with' : 'without'} the continuity sites)` : '';
+  console.log(`State: ${r.state}${cont}`);
+  r.sites.forEach(s => console.log(`  ${s.kind.padEnd(16)} file ${s.offset}  ${s.expect} -> ${s.write}`));
+  r.notes.forEach(n => console.log(`  note: ${n}`));
+}
+
+function aotCommand(cmd, bin, patchId, opts) {
+  let r;
+  try {
+    r = cmd === 'apply' ? aot.apply(bin, patchId, aotOpts(patchId, opts)) : aot.revert(bin, patchId);
+  } catch (e) {
+    die(e.message);
+  }
+  if (cmd === 'apply' && !r.changed) return console.log('Already patched, nothing to do');
+  if (r.backup) console.log(`Backup: ${r.backup}`);
+  console.log(cmd === 'apply'
+    ? `Verified: wrote ${r.written} instruction(s), re-signed, re-scanned as patched`
+    : `Reverted ${r.restored} instruction(s) from the sidecar, re-signed, re-scanned as unpatched`);
+}
+
 // --- cli -------------------------------------------------------------------
 
 function resolveBin() {
@@ -772,11 +888,13 @@ let cmd = 'scan';
 let patchId = 'subagent-model';
 let bin = null;
 let json = false;
+const opts = {};
 
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === 'scan' || a === 'apply' || a === 'revert' || a === 'status' || a === 'list') cmd = a;
   else if (a === '--json') json = true;
+  else if (a === '--no-continuity') opts.continuity = false;
   else if (a === '--patch') patchId = argv[++i];
   else if (a.startsWith('--patch=')) patchId = a.slice(8);
   else if (a === '--bin') bin = argv[++i];
@@ -794,22 +912,30 @@ if (!PATCHES[patchId]) die(`unknown patch: ${patchId}. Available: ${Object.keys(
 bin = bin ? path.resolve(bin) : resolveBin();
 if (!fs.existsSync(bin)) die(`binary not found: ${bin}`);
 
+const isAot = isAotImage(bin);
+const native = id => isAot && aot.ids.includes(id);
+const scanAny = id => (native(id) ? aotScan(bin, id, opts) : scan(bin, id));
+const printAny = (r, asJson) => (r.aot ? printAotScan(r, asJson) : printScan(r, asJson));
+
+// exitCode, not exit(): node was seen to hang once in teardown with the AOT image buffers alive.
 if (cmd === 'status') {
   // Exit 1 if ANY patch is abnormal — one bad fingerprint is the thing worth noticing.
   let bad = 0;
   const all = [];
   for (const id of Object.keys(PATCHES)) {
-    const r = scan(bin, id);
+    const r = scanAny(id);
     if (r.state === 'abnormal' || r.state === 'patched-inert') bad++;
     if (json) all.push(r);
-    else { printScan(r, false); console.log(); }
+    else { printAny(r, false); console.log(); }
   }
   if (json) console.log(JSON.stringify(all, null, 2));
-  process.exit(bad ? 1 : 0);
+  process.exitCode = bad ? 1 : 0;
 } else if (cmd === 'scan') {
-  const r = scan(bin, patchId);
-  printScan(r, json);
-  process.exit(r.state === 'abnormal' || r.state === 'patched-inert' ? 1 : 0);
+  const r = scanAny(patchId);
+  printAny(r, json);
+  process.exitCode = r.state === 'abnormal' || r.state === 'patched-inert' ? 1 : 0;
+} else if (native(patchId)) {
+  aotCommand(cmd, bin, patchId, opts);
 } else if (cmd === 'apply') {
   cmdApply(bin, patchId);
 } else {

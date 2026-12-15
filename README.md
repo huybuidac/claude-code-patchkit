@@ -49,11 +49,11 @@ Inside a Claude Code session:
 
 | Patch | Description | Risk |
 |-------|-------------|------|
-| [subagent-model](skills/claude-patch/patches/subagent-model.md) | Unlock `model` param on Agent tool — use any model id per-call | Low |
+| [subagent-model](skills/claude-patch/patches/subagent-model.md) | Unlock `model` param on Agent tool — use any model id per-call (JS builds and AOT builds) | Low |
 | [auto-compact-by-model](skills/claude-patch/patches/auto-compact-by-model.md) | Model-aware extended-context compact targets: Claude ≈400K, GPT ≈300K | Medium |
 | [free-opus](skills/claude-patch/patches/free-opus.md) | Drop the Opus-5-only `heron_brook` section that forbids spawning subagents/workflows | Low |
 | [resume-model](skills/claude-patch/patches/resume-model.md) | Keep a session's model on `--resume` when this build does not recognise the id | Medium |
-| [code-mode-gateway](skills/claude-patch/patches/code-mode-gateway.md) | Allow Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`) through a gateway, proxy, or third-party provider | Low |
+| [code-mode-gateway](skills/claude-patch/patches/code-mode-gateway.md) | Allow Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`) through a gateway, proxy, or third-party provider (JS builds and AOT builds) | Low |
 
 ### Freeing Opus 5 from the delegation ban
 
@@ -122,6 +122,17 @@ This also covers **bundle multiplicity** — the JS bundle is embedded 1 or 2 ti
 Since **2.1.250** the binary ships a JSC bytecode copy of each module and runs *that* instead of the JS source. A source-only patch then leaves its marker in the file and changes nothing. `apply` therefore also zeroes the bytecode-slice length of the one module holding the patch site. bun then compiles that module from source, which is the copy the patch edits, and every other module keeps its bytecode. `scan` reports a shadowed marker as `patched-inert` rather than `patched`.
 
 **A marker count is not proof a patch works.** Each patch doc lists a behavioural check, for example `claude mcp serve` + `tools/list` for `subagent-model`, or the TUI notice for `code-mode-gateway`.
+
+### AOT builds (2.1.339+)
+
+From 2.1.339 Claude Code is compiled ahead of time (`bun build --compile --aot`) into native ARM64 code, with no JS source left to edit. `patch-bin.js` detects this and delegates **`subagent-model`** and **`code-mode-gateway`** to [`aot.js`](skills/claude-patch/patches/aot.js), which rewrites a few native instructions:
+
+- `subagent-model`: 2 instructions;
+- `code-mode-gateway`: 11 call sites, or 9 with `--no-continuity`, which keeps `--resume` of Code Mode sessions refused.
+
+The sites are still derived, not hardcoded: from plaintext string constants in the image to the functions that load them, then checked against exact instruction shapes. A census of every call to the gated predicates makes an unexpected build scan `abnormal` instead of being half-patched.
+
+Tested on 2.1.339, 2.1.345 and 2.1.347, macOS arm64 only. The other patches have no native version; to keep them, stay on **2.1.337**, the last release with JS source. Details are in [SKILL.md](skills/claude-patch/SKILL.md#aot-compiled-binaries-21339).
 
 ### Windows specifics
 
